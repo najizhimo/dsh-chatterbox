@@ -5,7 +5,7 @@
 - 包名 `dsh-chatterbox`（行 id `chatterbox`，显示名 **`dsh-chatterbox`**）
 - 目录 `<插件>`
 - 监听 `127.0.0.1:18801`
-- 锁定会话 `session-00000000-0000-0000-0000-000000000000`
+- 锁定会话 `session-c91ff40d-bcf5-4d39-8ebb-919d01066421`（FLAI 工作区「闲聊」）
 - **一个插件全包**：既托管语音客户端（按键录音 → 本地识别，原独立的 ptt-daemon 插件已并进来），也接收它投回来的文本
 - **两种输入**：按住热键说话（默认 `PrintScreen`），或者打开输入框上的「自由麦克风」总控开关持续收音
 
@@ -20,13 +20,14 @@
 | 字段 | 说明 |
 |---|---|
 | `sessionId` | **输出会话**，UI 里的下拉框（列出当前会话，带标题与「未打开」标记；第一项「自动」= 按最近活跃）；选完保存**立刻切换**协议注入与投递目标（volatile） |
-| `speakSkillPath` | **音色档案（出声）**，UI 里是下拉框（`voices\cb_*` 成品音色文件夹，默认 `cb_Demo_CC0`）；换档案 = 换声音，**下一轮就生效**（volatile） |
-| `hotkey` | **按住说话按键**，默认 `printscreen`（界面上的「按住说话按键」）。支持组合键：`ctrl+alt+space`、`shift+f9`、`ctrl+shift+mouse4`…<br>点「录制按键」再按一下要用的键即可（Esc 取消）；改完约 1 秒重开语音端 |
+| `speakSkillPath` | **音色档案（出声）**，UI 里是下拉框（`voices\cb_*` 成品音色文件夹，默认 `cb_Asuka_Minato`）；换档案 = 换声音，**下一轮就生效**（volatile） |
+| `hotkey` | **按住说话按键**，默认 `printscreen`（界面上的「按住说话按键」）。支持组合键：`ctrl+alt+space`、`shift+f9`、`ctrl+shift+mouse4`…<br>点「录制按键」再按一下要用的键即可（Esc 取消）；改完约 1 秒重开语音端<br>**留空 = 停用按键说话**（只保留自由麦克风，不恢复默认键） |
 | `vadSilenceSeconds` | **投送延迟**（默认 `2.0`，范围 0.3–600，最多 1 位小数），UI 里的数字输入框，**改完约 1 秒内生效**（volatile） |
 | `leadInSeconds` | **开头补静音（秒）**（默认 `0.2`，0–2，两位小数）。为什么存在：模型生成的音频从第一个采样点就出声，而蓝牙耳机/声卡「起播」有几十到几百毫秒的启动延迟，不补就会**吞掉第一个音**。改完下一句生效（插件写 `audio-pad.json`，TTS 服务每次合成前读它） |
 | `tailSeconds` | **结尾补静音（秒）**（默认 `0.12`，0–2，两位小数）：末尾留一点静音，避免最后一个音被切断 |
 | `asrLanguage` | **识别语言**（下拉：自动 / 普通话 / English / 日本語 / 한국어 / 粵語，默认 `auto`）。SenseVoice 是多语种模型，auto 会自动判断；固定语言更准。<br>改完插件会自动重开语音端（约 1 秒），下一句生效 |
 | `replyMaxChars` | **回复长度上限（字）**（整数，默认 `0` = 不限，范围 0–500），UI 里的数字输入框；>0 时会把上限写进会话约定 |
+| `ttsIdleMinutes` | **TTS 空闲退出（分钟）**（整数，默认 `10`，范围 0–1440，0 = 不退出）：多少分钟没有合成请求就退出 TTS 服务并释放显存；下次语音输入/预热自动重新拉起 |
 | `voiceClient.autoStart` / `python` / `script` | 语音客户端：是否随 DSH 启动、`pythonw.exe` 与 `ptt.py` 路径（留空用默认）。热键见上面的 `hotkey` |
 | `voiceProtocol` / `voiceProtocolOrder` / `voiceProtocolText` | 是否注入约定、插入位次、覆盖文本 |
 | `port` / `token` / `mode` / `logFile` / `maxLogBytes` / `admitTimeoutMs` / `defaultCwd` | 端口、口令、投递模式、日志与超时 |
@@ -38,20 +39,20 @@
 ```
 voice_train\voices\
 ├─ （无 registry：每个档案的 voice.json 就是定义）
-├─ cb_Demo_CC0\              公開デモ音声（LibriVox・PD）
+├─ cb_Asuka_Minato\           飛鳥湊（歩サラ）
 │  ├─ SKILL.md                怎么念：命令、参数、边界、汇报格式
 │  ├─ voice.json              档案 id / 显示名 / 参考音路径（插件读它）
 │  ├─ MODEL_CARD.md           音色说明书（参考音来源、推理参数）
 │  ├─ samples\               参考音 wav（这个档案专属）
 │  └─ references\            用法 / 限制 / 排障细则
-└─ cb_My_Hero\                你自己的档案
+└─ cb_Saionzi_Kazari\         西園寺風莉（杏花），同构
 ```
 
 - **切换**：配置页「音色档案（出声）」下拉里选一个，下一轮生效；下拉数据来自 `GET /voice/profiles`。
 - **任意会话念出来**：插件向所有 agent 注入一条全局规则——说「念出来 / 念一下 / 用她的声音」时，
   按当前档案的 `SKILL.md` 用日语念，并带 `--profile <id>`；明确点名别的角色（如「让风莉说」）时才换档案。
 - **语音会话**：同一个档案，但正文按三段时间格式交付（见 §4）。
-- **新增档案**：复制 `cb_Demo_CC0` 改成 `cb_<角色>\`，改 `voice.json` 与 `SKILL.md` 里的 profile，
+- **新增档案**：复制 `cb_Asuka_Minato` 改成 `cb_<角色>\`，改 `voice.json` 与 `SKILL.md` 里的 profile，
   服务启动时扫描 `cb_*` 文件夹，所以新档案保存后重启语音端就会出现在下拉里。
 
 ### 语音客户端（原独立的 ptt-daemon 插件，已并入）
@@ -81,9 +82,9 @@ voice_train\voices\
       name: 'dsh-chatterbox'
       config:
         port: 18801
-        # sessionId: session-00000000-0000-0000-0000-000000000000
+        sessionId: session-c91ff40d-bcf5-4d39-8ebb-919d01066421
         voiceProtocol: true
-        # speakSkillPath: <插件>\..\voices\cb_My_Hero
+        speakSkillPath: <插件>\..\voices\cb_My_Hero
         voiceClient:
           autoStart: true
           hotkey: printscreen
@@ -95,7 +96,7 @@ voice_train\voices\
 
 ```
 curl -s http://127.0.0.1:18801/health
-{"ok":true,"version":"1.4.0","locked":"session-00000000-…",
+{"ok":true,"version":"1.4.0","locked":"session-c91ff40d-…",
  "voiceClient":{"running":true,"pid":9992,"hotkey":"printscreen", …},
  "speakSkillPath":"<插件>\\deps\\voices\\cb_Demo_CC0","voiceProfile":"Demo_CC0_ja", …}
 ```
@@ -105,7 +106,7 @@ curl -s http://127.0.0.1:18801/health
 
 ### 换一个声音
 
-1. 在 `voice_train\voices\` 下新建 `cb_<角色名>\`（照 `cb_Demo_CC0` 的结构：`SKILL.md` + `voice.json` + `samples\` + `MODEL_CARD.md` + `references\`）；
+1. 在 `voice_train\voices\` 下新建 `cb_<角色名>\`（照 `cb_Asuka_Minato` 的结构：`SKILL.md` + `voice.json` + `samples\` + `MODEL_CARD.md` + `references\`）；
 2. 写这个档案的 `voice.json`（id、参考音、`post` 参数），重启语音端；
 3. 插件设置页的「音色档案（出声）」下拉里选它；
 3. 下一句语音投递就会按新技能念。
@@ -217,8 +218,13 @@ curl -s http://127.0.0.1:18801/health
 - 配置页最下面还有一个「**音频保留天数**」（默认 3）：插件每 6 小时扫一次，
   把 `out\` 里更旧的 wav 移入回收站；`keep_` 开头的不清；设 0 表示不清理。
 - 手动触发一次：`curl -X POST http://127.0.0.1:18801/voice/sweep`。
-- 本机 TTS 服务（127.0.0.1:8763）也由插件托管：启动时若端口已有人应答就沿用，
-  否则自己拉起；插件退出时一并结束。相关配置：`ttsAutoStart` / `ttsPort` / `ttsPython`。
+- 本机 TTS 服务（127.0.0.1:8763）**按需启动**：插件启动时不预热；第一次语音投递、
+  点配置页顶部的「预热 TTS」、或 Agent 调用 `speak.py` 时才拉起（冷启动约 10–20 秒，
+  与录音/识别/思考部分重叠）。`ttsAutoStart` = 是否允许按需拉起；`ttsPort` / `ttsPython`
+  见下文路径表。
+- **空闲自动退出**：`ttsIdleMinutes`（默认 10，0 = 不退出）——多少分钟没有合成请求就
+  退出服务并释放显存；再次使用自动重新拉起。手动预热/停止：`POST /voice/warm`、
+  `speak.py --start` / `--stop`。
 
 > 新机器安装顺序见 `docs/INSTALL.zh.md`；自己新建音色档案见 `docs/VOICE_PROFILE.zh.md`；音色文件夹放在 `<插件>\deps\voices\` 或工作区 `voices\` 会被自动发现。
 
@@ -232,6 +238,9 @@ curl -s http://127.0.0.1:18801/health
 含 python import 抽查与模型体积校验），再点「重新检测」刷新。
 
 每一项显示：名称、✓/✗、体积、**路径来源**（配置 / 环境变量 / 默认）、完整路径、完整性结论、缺失提示。
+
+页面顶部与配置页顶部都有「**预热 TTS**」：只拉起 TTS 服务、不等模型装载完成（约 10–20 秒），
+适合在开会话前手动提前装好，避免第一次回复等冷启动。
 
 **下载并安装缺失**：按 `deps/manifest.json` 从官方发布页下载 ASR 模型（int8，155 MB）、
 Silero VAD（1.8 MB）、Irodori 源码，默认装到 `<插件>\deps\`（可在依赖页改）；

@@ -62,6 +62,28 @@ def post(port, path, payload, timeout=300):
         return json.loads(r.read().decode('utf-8'))
 
 
+def list_profiles_local():
+    """不启动服务，直接扫描 voices/cb_*/voice.json（列档案不该占显存）。"""
+    rows = {}
+    for base in VOICE_DIRS:
+        for folder in sorted(pathlib.Path(base).glob('cb_*')):
+            manifest = folder / 'voice.json'
+            if not manifest.is_file():
+                continue
+            try:
+                data = json.loads(manifest.read_text(encoding='utf-8'))
+            except (OSError, json.JSONDecodeError):
+                continue
+            pid = data.get('profile') or folder.name
+            rows.setdefault(pid, {
+                'display': data.get('display'),
+                'cv': data.get('cv'),
+                'ref': pathlib.Path(data.get('ref') or '').name,
+                'version': data.get('version') or data.get('notes'),
+            })
+    return rows
+
+
 def ensure_daemon(port, quiet=False):
     h = health(port)
     if h and h.get('ready'):
@@ -130,9 +152,15 @@ def main():
         VOICES = VOICE_DIRS[0]
 
     if args.list:
-        h = ensure_daemon(args.port, quiet=True)
-        for pid, info in (h.get('profiles') or {}).items():
-            mark = ' *' if pid == h.get('default_profile') else ''
+        h = health(args.port)
+        if h and h.get('ready'):
+            profiles = h.get('profiles') or {}
+            default = h.get('default_profile')
+        else:
+            profiles = list_profiles_local()
+            default = None
+        for pid, info in profiles.items():
+            mark = ' *' if pid == default else ''
             print(f"{pid}{mark}\n    display={info.get('display')}  cv={info.get('cv')}  "
                   f"ref={info.get('ref')}  version={info.get('version')}")
         return

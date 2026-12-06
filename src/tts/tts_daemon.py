@@ -73,6 +73,9 @@ import soften_breaths as sb                                        # noqa: E402
 LOG_PATH = LOGS / 'tts_daemon.log'
 _log_lock = threading.Lock()
 _synth_lock = threading.Lock()
+# 空闲退出：最后一次活动时间与在飞 /say 请求数（由 Handler 维护）。
+_activity = {'last': time.time(), 'inflight': 0}
+IDLE_EXIT_S = 0
 
 
 def log(msg):
@@ -337,6 +340,7 @@ class Handler(BaseHTTPRequestHandler):
     worker = None
     parent_pid = 0
     started = None
+    idle_exit_s = 0
 
     def log_message(self, fmt, *args):      # keep the console quiet
         pass
@@ -379,6 +383,9 @@ class Handler(BaseHTTPRequestHandler):
                     for pid, e in (w.registry['profiles'].items() if w else [])
                 },
                 'uptime_s': round(time.time() - self.started, 1) if self.started else None,
+                'idle_exit_s': self.idle_exit_s,
+                'idle_s': round(time.time() - _activity['last'], 1),
+                'inflight': _activity['inflight'],
             })
             return
         self._json(404, {'ok': False, 'error': 'not found'})
@@ -388,16 +395,22 @@ class Handler(BaseHTTPRequestHandler):
         try:
             if path == '/say':
                 body = self._body()
-                res = self.worker.say(body.get('text', ''), body.get('name') or None,
-                                      body.get('profile'), body.get('caption') or None,
-                                      body.get('breaths'), bool(body.get('raw')),
-                                      body.get('topic_breaths'))
-                if body.get('play'):
-                    play_async(res['wav'])
-                log(f'say [{res["profile"]}] {res["chars"]} chars -> {res["duration"]:.2f}s audio in '
-                    f'{res["gen_s"]:.2f}s (RTF {res["rtf"]})'
-                    f'{(" caption=" + res["caption"]) if res.get("caption") else ""}  '
-                    f'{pathlib.Path(res["wav"]).name}')
+                _activity['inflight'] += 1
+                _activity['last'] = time.time()
+                try:
+                    res = self.worker.say(body.get('text', ''), body.get('name') or None,
+                                          body.get('profile'), body.get('caption') or None,
+                                          body.get('breaths'), bool(body.get('raw')),
+                                          body.get('topic_breaths'))
+                    if body.get('play'):
+                        play_async(res['wav'])
+                    log(f'say [{res["profile"]}] {res["chars"]} chars -> {res["duration"]:.2f}s audio in '
+                        f'{res["gen_s"]:.2f}s (RTF {res["rtf"]})'
+                        f'{(" caption=" + res["caption"]) if res.get("caption") else ""}  '
+                        f'{pathlib.Path(res["wav"]).name}')
+                finally:
+                    _activity['inflight'] -= 1
+                    _activity['last'] = time.time()
                 self._json(200, res)
                 return
             if path == '/quit':
@@ -417,6 +430,10 @@ class Handler(BaseHTTPRequestHandler):
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument('--port', type=int, default=8763)
+    ap.add_argument('--idle-exit-seconds', type=int, default=600,
+                    help='空闲多少秒没有合成请求就退出并释放显存（0 = 不退出）')
+    ap.add_argument('--idle-check-seconds', type=int, default=30,
+                    help='空闲检查间隔（秒）')
     ap.add_argument('--parent-pid', type=int, default=0)
     ap.add_argument('--parent-exe', default='DeepSeek Harness.exe',
                     help='没有 --parent-pid 时，按镜像名看住 DSH 主进程')
@@ -452,6 +469,7 @@ def main():
     Handler.started = started
 
     worker.load()
+    _activity['last'] = time.time()
 
     try:
         server = ThreadingHTTPServer(('127.0.0.1', args.port), Handler)
@@ -460,6 +478,29 @@ def main():
         return
     threading.Thread(target=server.serve_forever, daemon=True).start()
     log(f'listening on http://127.0.0.1:{args.port}')
+
+    global IDLE_EXIT_S
+    IDLE_EXIT_S = max(0, int(args.idle_exit_seconds))
+    Handler.idle_exit_s = IDLE_EXIT_S
+    if IDLE_EXIT_S > 0:
+        check_s = max(1, int(args.idle_check_seconds))
+
+        def idle_watch():
+            while True:
+                time.sleep(check_s)
+                if not (Handler.worker and Handler.worker.ready):
+                    continue
+                if _activity['inflight'] > 0:
+                    continue
+                idle = time.time() - _activity['last']
+                if idle >= IDLE_EXIT_S:
+                    log(f'idle for {idle:.0f}s (>= {IDLE_EXIT_S}s); exiting to free VRAM')
+                    os._exit(0)
+
+        threading.Thread(target=idle_watch, daemon=True).start()
+        log(f'idle exit after {IDLE_EXIT_S}s without a /say request (check every {check_s}s)')
+    else:
+        log('idle exit disabled (idle-exit-seconds=0)')
 
     if args.parent_pid:
         def watch():

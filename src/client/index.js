@@ -120,7 +120,7 @@ const FIELDS = [
     key: 'hotkey',
     id: 'chatterbox-hotkey',
     label: '按住说话按键',
-    hint: '按住的这个键（可以是组合键）说话，松开结束。点「录制按键」再按一下要用的键即可；也可以手写，例如 printscreen、f9、ctrl+alt+space、shift+mouse4。改完约 1 秒重开语音端。',
+    hint: '按住的这个键（可以是组合键）说话，松开结束。点「录制按键」再按一下要用的键即可；也可以手写，例如 printscreen、f9、ctrl+alt+space、shift+mouse4。**留空 = 停用按键说话**（只保留自由麦克风）。改完约 1 秒重开语音端。',
     kind: 'text',
     capture: true,
     placeholder: 'printscreen',
@@ -171,6 +171,18 @@ const FIELDS = [
     integer: true,
     min: 0,
     max: 365,
+    step: 1,
+    width: 74,
+  },
+  {
+    key: 'ttsIdleMinutes',
+    id: 'chatterbox-tts-idle',
+    label: 'TTS 空闲退出（分钟）',
+    hint: '多少分钟没有语音活动就释放显存并退出服务；0 = 不退出。默认 10。下次语音输入或点「预热 TTS」会自动重新拉起。',
+    kind: 'number',
+    integer: true,
+    min: 0,
+    max: 1440,
     step: 1,
     width: 74,
   },
@@ -275,7 +287,8 @@ const HOTKEY_KEYS = new Set([
 /** null when usable, otherwise the message shown under the field. */
 const hotkeyProblem = (raw) => {
   const text = String(raw ?? '').trim().toLowerCase();
-  if (text === '') return '按住说话按键不能为空';
+  // 留空 = 停用按键说话（只保留自由麦克风），是合法配置，不是填写错误。
+  if (text === '') return null;
   const parts = text.split('+').map((part) => part.trim()).filter((part) => part.length > 0);
   const key = parts[parts.length - 1];
   const mods = parts.slice(0, -1);
@@ -305,6 +318,44 @@ const keyNameFromCode = (code) => {
   if (/^F([1-9]|1[0-9]|2[0-4])$/.test(code)) return code.toLowerCase();
   return null;
 };
+/** 预热 TTS：按需拉起服务（不等模型装载完成）；配置页与依赖页共用。 */
+function WarmTtsButton(props) {
+  const [busy, setBusy] = React.useState(false);
+  const [text, setText] = React.useState(null);
+  const [kind, setKind] = React.useState(null);
+  const run = async () => {
+    setBusy(true);
+    setKind(null);
+    setText('已请求，装载中…');
+    try {
+      const response = await fetch(`${INGEST}/voice/warm`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: '{}',
+      });
+      const body = await response.json();
+      if (!body || body.ok !== true) {
+        throw new Error(body && body.disabled ? '已禁用（ttsAutoStart=false）'
+          : (body && body.error && body.error.message) || ('HTTP ' + response.status));
+      }
+      setKind('ok');
+      setText(body.ready ? '已就绪' : '装载中（首次约 10–20 秒）');
+      if (typeof props.onWarmed === 'function') props.onWarmed(body);
+    } catch (error) {
+      setKind('err');
+      setText('预热失败：' + String((error && error.message) || error));
+    } finally {
+      setBusy(false);
+    }
+  };
+  const color = kind === 'err' ? 'var(--dsw-alias-state-error-primary)'
+    : kind === 'ok' ? 'var(--dsw-alias-state-success-primary)' : undefined;
+  return h('div', { style: { display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' } },
+    h('button', { type: 'button', disabled: busy, onClick: run, style: busy ? buttonDisabledStyle : buttonStyle },
+      busy ? '预热中…' : (props.label || '预热 TTS')),
+    text === null ? null : h('span', { style: { ...hintStyle, color } }, text));
+}
+
 /** Render the settings form for this row. */
 function SettingsForm(props) {
   const form = props.form;
@@ -533,6 +584,7 @@ function SettingsForm(props) {
 
 
   return h('div', { style: { display: 'flex', flexDirection: 'column', gap: 10, padding: '4px 0 12px' } },
+    h(WarmTtsButton, { key: 'warm-top' }),
     ...FIELDS.map((field) => h('div', { key: field.key, style: { display: 'flex', flexDirection: 'column', gap: 6 } },
       h('label', { style: labelStyle, htmlFor: field.id }, field.label),
       field.kind === 'select'
@@ -886,7 +938,8 @@ function DependencyPage() {
     : pathMessage.kind === 'ok' ? 'var(--dsw-alias-state-success-primary)' : 'var(--dsw-alias-state-error-primary)';
 
   return h('div', { style: { display: 'flex', flexDirection: 'column', gap: 12, padding: '4px 0 16px' } },
-    // ---- 置顶：检测按钮 + 结论 ----
+    // ---- 置顶：预热 TTS + 检测按钮 + 结论 ----
+    h(WarmTtsButton, { key: 'warm-top', label: '预热 TTS（首次出声更快）' }),
     h('div', { style: { display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' } },
       h('button', {
         type: 'button',

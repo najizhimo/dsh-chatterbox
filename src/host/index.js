@@ -102,45 +102,14 @@ export const Config = z.object({
     .volatile(),
   ttsAutoStart: z.boolean()
     .default(true)
-    .description('随插件启动本机 TTS 服务（8763 已有人在跑就复用，不重复启动）'),
-  ttsPort: z.number()
-    .min(1024)
-    .max(65535)
-    .step(1)
-    .default(8763)
-    .description('本机 TTS 服务端口'),
-  audioDir: z.string().default('').description('音频输出目录（留空用插件根目录下的 out\\）'),
-  audioRetentionDays: z.number()
+    .description('允许按需启动本机 TTS 服务（不预热；首次出声或点「预热 TTS」时才拉起）'),
+  ttsIdleMinutes: z.number()
     .min(0)
-    .max(365)
+    .max(1440)
     .step(1)
-    .default(3)
-    .description('音频保留天数：超过这么多天的 out\\*.wav 会被移入回收站（0 = 不清理，keep_ 前缀永不清理）')
+    .default(10)
+    .description('TTS 空闲退出：多少分钟没有语音活动就释放显存并退出（0 = 不退出）')
     .volatile(),
-  ttsAutoStart: z.boolean()
-    .default(true)
-    .description('随插件启动本机 TTS 服务（8763 已有人在跑就复用，不重复启动）'),
-  ttsPort: z.number()
-    .min(1024)
-    .max(65535)
-    .step(1)
-    .default(8763)
-    .description('本机 TTS 服务端口'),
-  ttsPython: z.string()
-    .default('')
-    .description('跑 TTS 服务的 python.exe（留空用工作区 irodori 的 .venv）')
-    .volatile(),
-  audioDir: z.string().default('').description('音频输出目录（留空用插件根目录下的 out\\）'),
-  audioRetentionDays: z.number()
-    .min(0)
-    .max(365)
-    .step(1)
-    .default(3)
-    .description('音频保留天数：超过这么多天的 out\\*.wav 会被移入回收站（0 = 不清理，keep_ 前缀永不清理）')
-    .volatile(),
-  ttsAutoStart: z.boolean()
-    .default(true)
-    .description('随插件启动本机 TTS 服务（8763 已有人在跑就复用，不重复启动）'),
   ttsPort: z.number()
     .min(1024)
     .max(65535)
@@ -721,7 +690,7 @@ export function apply(ctx, config = {}) {
         voiceState.child = null
         voiceState.pid = null
       })
-      log(`voice client spawned pid=${voiceState.pid} hotkey=${voiceOptions.hotkey} parent_pid=${process.pid}`)
+      log(`voice client spawned pid=${voiceState.pid} hotkey=${hotkeySpec()} parent_pid=${process.pid}`)
     } catch (error) {
       log(`voice client start failed: ${error?.message ?? error}`)
     }
@@ -1178,8 +1147,10 @@ export function apply(ctx, config = {}) {
   /** Accepts `f9`, `ctrl+alt+space`, `mouse4`; anything else falls back to printscreen. */
   const normalizeHotkey = (raw) => {
     const text = typeof raw === 'string' ? raw.trim().toLowerCase() : ''
+    // 留空 = 主动停用按键说话（只保留自由麦克风），不是配置错误。
+    if (text === '') return { spec: 'none', ok: true, reason: '' }
     const parts = text.split('+').map((part) => part.trim()).filter((part) => part.length > 0)
-    if (parts.length === 0) return { spec: 'printscreen', ok: false, reason: 'empty' }
+    if (parts.length === 0) return { spec: 'none', ok: true, reason: '' }
     const key = parts[parts.length - 1]
     const mods = parts.slice(0, -1)
     const keyOk = /^[a-z0-9]$/.test(key) || HOTKEY_KEYS.has(key)
@@ -1399,6 +1370,7 @@ export function apply(ctx, config = {}) {
       asrLanguage: asrLanguage(),
       hotkey: hotkeySpec(),
       voiceDisplay: voiceInfo().display,
+      tts: ttsReport(),
       speakSkillPathLive: config?.speakSkillPath !== null
         && typeof config?.speakSkillPath === 'object'
         && typeof config.speakSkillPath.get === 'function',
@@ -1947,7 +1919,7 @@ export function apply(ctx, config = {}) {
   }
 
   // ---- 本机 TTS 服务：插件自己拉起、看护、退出时收掉 ----
-  const ttsState = { child: null, timer: null, attempts: 0 }
+  const ttsState = { child: null, timer: null, attempts: 0, lastExit: null, lastWarmAt: 0 }
 
   /** Every dir the daemon should scan: the active profile's parent + discoverable ones. */
   const ttsVoicesDir = () => {
@@ -1959,6 +1931,20 @@ export function apply(ctx, config = {}) {
     return [...new Set(dirs)].join(';')
   }
   const ttsPort = () => String(options.ttsPort ?? 8763)
+  // 空闲退出：0 = 永不退出；非法值回落到 10 分钟。
+  const ttsIdleMinutes = () => {
+    const value = Number(options.ttsIdleMinutes)
+    return Number.isFinite(value) ? Math.max(0, Math.min(1440, value)) : 10
+  }
+  const ttsIdleSeconds = () => Math.round(ttsIdleMinutes() * 60)
+  const ttsReport = () => ({
+    running: ttsState.child !== null,
+    port: ttsPort(),
+    idleMinutes: ttsIdleMinutes(),
+    idleExitSeconds: ttsIdleSeconds(),
+    lastWarmAt: ttsState.lastWarmAt || null,
+    lastExit: ttsState.lastExit,
+  })
   const configuredPath = (value) => (typeof value === 'string' && value.trim() !== '' ? value.trim() : '')
 
   // ---- 外部依赖路径：插件自己的 JSON（配置页第 2 页写，不塞进 Config） ----
@@ -2056,7 +2042,7 @@ export function apply(ctx, config = {}) {
     if (options.ttsAutoStart === false) return
     if (ttsState.child !== null) return
     const live = await ttsHealth()
-    if (live !== null) {
+    if (live !== null && live.ready === true) {
       log('tts: reusing the service already on 127.0.0.1:' + ttsPort())
       return
     }
@@ -2070,6 +2056,7 @@ export function apply(ctx, config = {}) {
     } catch (error) {
       log('tts: cannot prepare dirs: ' + (error?.message ?? error))
     }
+    ttsState.lastWarmAt = Date.now()
     const child = spawn(python, [
       script,
       '--port', ttsPort(),
@@ -2078,20 +2065,20 @@ export function apply(ctx, config = {}) {
       '--logs', path.join(PLUGIN_DIR, 'logs'),
       '--hf-home', hfHomePath(),
       '--irodori', ttsIrodoriPath(),
+      '--idle-exit-seconds', String(ttsIdleSeconds()),
       '--parent-pid', String(process.pid),
     ], { cwd: PLUGIN_DIR, stdio: 'ignore', windowsHide: true })
     ttsState.child = child
     ttsState.attempts += 1
-    log('tts: spawned daemon pid=' + child.pid + ' port=' + ttsPort() + ' voices=' + ttsVoicesDir())
+    log('tts: spawned daemon pid=' + child.pid + ' port=' + ttsPort()
+      + ' idleExit=' + ttsIdleSeconds() + 's voices=' + ttsVoicesDir())
     child.on('error', (error) => log('tts: spawn failed: ' + (error?.message ?? error)))
     child.on('exit', (code) => {
       if (ttsState.child === child) ttsState.child = null
-      log('tts: daemon exited code=' + code)
-      if (state.disposed || options.ttsAutoStart === false || ttsState.attempts >= 3) return
-      const timer = setTimeout(() => {
-        if (!state.disposed) ensureTts().catch(() => {})
-      }, 5000)
-      if (typeof timer.unref === 'function') timer.unref()
+      ttsState.lastExit = { code, at: Date.now() }
+      // 按需启动：退出后不自动重启。空闲退出（code 0）与崩溃都交给下一次
+      // 语音输入/预热/合成按需拉起，避免空闲退与被重启互相打架。
+      log('tts: daemon exited code=' + code + ' (lazy start: no auto-restart)')
     })
   }
 
@@ -2349,7 +2336,7 @@ export function apply(ctx, config = {}) {
         version: VERSION,
         routes: [
           'GET /health', 'GET /target', 'POST /target', 'POST /submit',
-          'GET /session?id=&match=', 'GET /voice/state', 'POST /voice/free-mic',
+          'GET /session?id=&match=', 'GET /voice/state', 'POST /voice/free-mic', 'POST /voice/warm',
           'POST /voice/listening', 'POST /voice/check-path', 'GET /voice/sessions', 'GET /voice/profiles', 'GET /voice/play?name=', 'POST /voice/replay', 'GET /voice/glossary', 'POST /voice/glossary', 'DELETE /voice/glossary', 'POST /voice/sweep', 'GET /voice/deps', 'GET /voice/paths', 'POST /voice/paths', 'GET /voice/deps/install', 'POST /voice/deps/install', 'GET /voice/personas', 'GET /voice/presets', 'GET /voice/protocol',
         ],
       })
@@ -2609,7 +2596,27 @@ export function apply(ctx, config = {}) {
       if (typeof body.enabled !== 'boolean') {
         throw new ApiError(400, 'ptt/bad-request', 'send {"enabled": true|false}')
       }
+      if (body.enabled === true && options.ttsAutoStart !== false) {
+        ensureTts().catch((error) => log('tts: warm on free-mic failed: ' + (error?.message ?? error)))
+      }
       send(response, 200, setFreeMic(body.enabled))
+      return
+    }
+    // 手动/输入侧预热：只拉起服务，不等模型装载完成（客户端可轮询 /health）。
+    if (routeName === 'POST /voice/warm' || routeName === 'POST /ptt/warm') {
+      if (options.ttsAutoStart === false) {
+        send(response, 200, { ok: false, disabled: true, reason: 'ttsAutoStart=false' })
+        return
+      }
+      await ensureTts()
+      const live = await ttsHealth(800)
+      send(response, 200, {
+        ok: true,
+        running: ttsState.child !== null,
+        ready: live !== null && live.ready === true,
+        port: ttsPort(),
+        idleExitSeconds: ttsIdleSeconds(),
+      })
       return
     }
     if (routeName === 'GET /voice/profiles') {
@@ -2695,6 +2702,10 @@ export function apply(ctx, config = {}) {
     if (routeName === 'POST /submit' || routeName === 'POST /ptt/submit') {
       if (!authorized(request)) throw new ApiError(401, 'ptt/unauthorized', 'missing or wrong x-ptt-token')
       const body = await readJsonBody(request)
+      // 有语音进来就按需预热 TTS：和识别/思考并行，减少第一次出声的等待。
+      if (options.ttsAutoStart !== false) {
+        ensureTts().catch((error) => log('tts: warm on submit failed: ' + (error?.message ?? error)))
+      }
       send(response, 200, await admit(body))
       return
     }
@@ -2737,8 +2748,7 @@ export function apply(ctx, config = {}) {
   server.listen(options.port, '127.0.0.1', () => {
     log(`listening on http://127.0.0.1:${options.port} version=${VERSION} pid=${process.pid}`)
     if (voiceOptions.autoStart !== false) startVoiceClient()
-    // 本机 TTS：8763 已有人在跑就沿用，否则自己拉起（--parent-pid 兜底）。
-    ensureTts().catch((error) => log('tts: startup failed: ' + (error?.message ?? error)))
+    // 本机 TTS 按需启动：这里不预热。首次语音投递 / 手动预热 / speak.py 会拉起。
     // 音频自清理：启动 10 秒后扫一次，之后每 6 小时一次。
     const firstSweep = setTimeout(() => {
       if (!state.disposed) {
@@ -2762,6 +2772,8 @@ export function apply(ctx, config = {}) {
   })
 
   writePadFile()
+  // 数据根目录整体登记：清理侧判 protected，venv 与三个 state 文件由父项吸收。
+  registerArtifact('state', path.join(LOCAL_DIR, 'dsh', 'dsh-chatterbox'), 'manual', 'review', false)
   registerArtifact('log', path.join(LOCAL_DIR, 'dsh', 'dsh-chatterbox', 'logs'), 'manual', 'safe', true)
   registerArtifact('state', path.join(LOCAL_DIR, 'dsh', 'dsh-chatterbox', 'audio-pad.json'), 'manual', 'review', false)
   registerArtifact('state', path.join(LOCAL_DIR, 'dsh', 'dsh-chatterbox', 'glossary.json'), 'manual', 'review', false)
