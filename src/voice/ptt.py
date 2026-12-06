@@ -85,6 +85,42 @@ def load_recognizer(model, tokens, language, threads):
     )
 
 
+# ASR 懒加载：进程启动不占内存，第一次要识别时才装载（约 1 秒）。
+_ENGINE = {"obj": None, "lock": threading.Lock()}
+
+
+def get_rec_engine(args):
+    engine = _ENGINE["obj"]
+    if engine is not None:
+        return engine
+    with _ENGINE["lock"]:
+        if _ENGINE["obj"] is None:
+            t0 = time.time()
+            log(f"loading ASR model ... ({pathlib.Path(args.model).name})")
+            _ENGINE["obj"] = load_recognizer(args.model, args.tokens, args.language, args.threads)
+            log(f"ASR model ready in {time.time() - t0:.2f}s")
+        return _ENGINE["obj"]
+
+
+def preload_asr(args):
+    """后台预装 ASR：按下键/开始听的时候调用，与录音并行。"""
+    try:
+        get_rec_engine(args)
+    except Exception as exc:                       # noqa: BLE001
+        log(f"ASR preload failed: {exc}")
+
+
+def warm_tts():
+    """通知 Host 预热 TTS 服务（按需启动，失败忽略）。"""
+    try:
+        req = urllib.request.Request(f"{INGEST}/voice/warm", data=b"{}", method="POST",
+                                     headers={"Content-Type": "application/json"})
+        with LOCAL_OPENER.open(req, timeout=1):
+            pass
+    except Exception:                              # noqa: BLE001
+        pass
+
+
 def recognize(rec, samples):
     stream = rec.create_stream()
     stream.accept_waveform(SAMPLE_RATE, samples)
@@ -395,7 +431,7 @@ def glossary_for(args):
     return _GLOSSARY
 
 
-def deliver(audio, tag, args, rec_engine):
+def deliver(audio, tag, args, rec_engine=None):
     """把一段音频投出去：门限 → 识别 → 投递。两个入口共用。"""
     dur = len(audio) / SAMPLE_RATE
     peak = float(np.max(np.abs(audio))) if len(audio) else 0.0
@@ -403,7 +439,7 @@ def deliver(audio, tag, args, rec_engine):
         log(f"{tag} discard: {dur:.2f}s peak={peak:.3f} (too short / too quiet)")
         return False
     t1 = time.time()
-    text = recognize(rec_engine, audio)
+    text = recognize(rec_engine or get_rec_engine(args), audio)
     asr_s = time.time() - t1
     log(f"{tag} {dur:.2f}s → asr {asr_s:.2f}s → {text!r}")
     text = glossary_for(args).apply(text)
@@ -564,6 +600,8 @@ class FreeMicController(threading.Thread):
         self.listening = True
         log(f"free-mic: listening (silence>{self.silence:g}s)")
         report_listening(True)
+        threading.Thread(target=preload_asr, args=(self.args,), daemon=True).start()
+        threading.Thread(target=warm_tts, daemon=True).start()
 
     def _log_transition(self, enabled, paused):
         if enabled == self.last_enabled and (not enabled or paused == self.last_paused):
@@ -662,7 +700,13 @@ class FreeMicController(threading.Thread):
 # ---------------------------------------------------------------- 主循环
 
 def parse_hotkey(spec):
-    parts = [p.strip().lower() for p in spec.split("+") if p.strip()]
+    text = (spec or "").strip().lower()
+    # 设置页把「按住说话按键」留空时，Host 传 none：只保留自由麦克风。
+    if text in ("", "none", "off", "disabled"):
+        return None, []
+    parts = [p.strip().lower() for p in text.split("+") if p.strip()]
+    if not parts:
+        return None, []
     return parts[-1], parts[:-1]
 
 
@@ -808,13 +852,11 @@ def run(args):
     tokens = args.tokens
     if not pathlib.Path(model).exists() or not pathlib.Path(tokens).exists():
         raise SystemExit(f"model/tokens 不存在：{model} / {tokens}")
-    log(f"loading model ... ({pathlib.Path(model).name})")
+    # ASR 懒加载：这里不装载模型，第一次按键/开始听的时候再装（见 get_rec_engine）。
+    log(f"ASR lazy-load enabled ({pathlib.Path(model).name}); host={os.environ.get('COMPUTERNAME')}, device={args.device}")
     if args.parent_pid:
         threading.Thread(target=watch_parent, args=(args.parent_pid,), daemon=True).start()
         log(f"watching parent pid={args.parent_pid}")
-    t0 = time.time()
-    rec_engine = load_recognizer(model, tokens, args.language, args.threads)
-    log(f"model ready in {time.time() - t0:.2f}s, host={os.environ.get('COMPUTERNAME')}, device={args.device}")
 
     TMP.mkdir(parents=True, exist_ok=True)
     register_artifact(TMP, "temp-dir", "run-end", "safe", True)
@@ -831,7 +873,7 @@ def run(args):
 
     state["free_mode"] = False
     if not args.no_free_mic:
-        FreeMicController(mic, rec_engine, args, state).start()
+        FreeMicController(mic, None, args, state).start()
 
     def start():
         if state["active"] or mic.error:
@@ -843,6 +885,9 @@ def run(args):
         state["active"] = True
         t_start["t"] = time.time()
         log(f"hotkey press — recording ({args.hotkey})")
+        # 录音的同时预装 ASR、预热 TTS，减少首次使用的等待。
+        threading.Thread(target=preload_asr, args=(args,), daemon=True).start()
+        threading.Thread(target=warm_tts, daemon=True).start()
 
     def finish():
         # 低层钩子回调有 ~300 ms 超时（LowLevelHooksTimeout），回调里一阻塞，
@@ -871,7 +916,7 @@ def run(args):
             soundfile.write(str(path), audio, SAMPLE_RATE, subtype="PCM_16")
         except Exception:                                   # noqa: BLE001
             path = None
-        deliver(audio, "record", args, rec_engine)
+        deliver(audio, "record", args)
         if path is not None and not args.keep_audio:
             try:
                 path.unlink()
@@ -882,7 +927,9 @@ def run(args):
 
     key, mods = parse_hotkey(args.hotkey)
 
-    if key in XBUTTON:
+    if key is None:
+        log("hotkey disabled — 按住说话已停用，只能用自由麦克风")
+    elif key in XBUTTON:
         threading.Thread(target=start_mouse_hook,
                          args=(key, "shift" in mods, start, finish),
                          daemon=True).start()
