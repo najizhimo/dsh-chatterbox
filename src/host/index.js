@@ -2977,18 +2977,36 @@ export function apply(ctx, config = {}) {
 
   // Any Session may be asked to "念出来": register the rule unscoped. It only
   // fires on an explicit request, so it stays out of the way elsewhere.
+  // systemPrompt mounts in its own row; injecting waits for it instead of
+  // reading it once during apply (that read raced the mount and lost).
   try {
-    const prompt = ctx.get('systemPrompt')
-    if (prompt && typeof prompt.section === 'function') {
-      ctx.effect(() => prompt.section({
-        name: 'chatterbox:voice',
-        order: 55,
-        interpolate: false,
-        text: () => globalVoiceRule(voiceInfo(), listVoiceProfiles(), ingestBase(), activePersona()),
-      }))
-      log('global 念出来 rule registered')
+    if (typeof ctx.inject === 'function') {
+      ctx.inject(['systemPrompt'], (scope) => {
+        try {
+          scope.effect(() => scope.systemPrompt.section({
+            name: 'chatterbox:voice',
+            order: 55,
+            interpolate: false,
+            text: () => globalVoiceRule(voiceInfo(), listVoiceProfiles(), ingestBase(), activePersona()),
+          }))
+          log('global 念出来 rule registered')
+        } catch (error) {
+          log(`global voice rule failed: ${error?.message ?? error}`)
+        }
+      })
     } else {
-      log('systemPrompt unavailable: global 念出来 rule skipped')
+      const prompt = ctx.get('systemPrompt')
+      if (prompt && typeof prompt.section === 'function') {
+        ctx.effect(() => prompt.section({
+          name: 'chatterbox:voice',
+          order: 55,
+          interpolate: false,
+          text: () => globalVoiceRule(voiceInfo(), listVoiceProfiles(), ingestBase(), activePersona()),
+        }))
+        log('global 念出来 rule registered (direct)')
+      } else {
+        log('systemPrompt unavailable: global 念出来 rule skipped')
+      }
     }
   } catch (error) {
     log(`global voice rule failed: ${error?.message ?? error}`)

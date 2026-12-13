@@ -1306,12 +1306,13 @@ function apply(ctx) {
     yield ctx.slots.register({ name: 'conversation.input.left', id: 'dsh-chatterbox-free-mic', order: 25 }, FreeMicButton);
   });
 
-  // Second settings page: Settings → Plugins → 「chatterbox 依赖」.
-  ctx.slots.inject('settings.plugins.tab', function* () {
+  // Settings → 「chatterbox 依赖」. settings.plugins.tab was removed in DSH
+  // 0.2.2-rc.3; a settings.section is the current way to add a page there.
+  ctx.slots.inject('settings.section', function* () {
     yield ctx.slots.register({
-      name: 'settings.plugins.tab',
+      name: 'settings.section',
       id: 'dsh-chatterbox-deps',
-      order: 50,
+      order: 40,
       label: 'chatterbox 依赖',
     }, DependencyPage);
   });
